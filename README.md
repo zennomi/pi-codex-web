@@ -1,18 +1,83 @@
 # pi-codex-web
 
-Pi extension that exposes Codex's native Responses API web search as Pi tools.
-It talks directly to the Codex Responses endpoint and can reuse the ChatGPT
-credentials stored by Codex in `auth.json`.
+Pi extension that exposes Codex's native Responses API web search as a Pi tool.
+It talks directly to the Codex Responses endpoint and prioritizes active
+accounts in `~/.cli-proxy-api/` before falling back to Codex `auth.json`.
+If Codex fails, the same tool falls back to Antigravity grounded web search.
 
 ## Tools
 
-- `search_query` — live web search, with optional related queries, domains, and freshness hint.
-- `open` — open a URL and return grounded page content.
-- `find_in_page` — find a phrase in a URL.
+- `ai_web_search` — live web search, with optional related queries, domains, and freshness hint.
+  Codex is the primary provider; Antigravity is the automatic fallback.
 
 The implementation follows Codex's request shape: a streamed `POST` to
-`/responses` with a `web_search` tool whose `external_web_access` is `true`.
-It does not spawn `codex exec` or depend on the Codex CLI binary.
+`/responses` with a `web_search` tool whose `external_web_access` is `true`
+and `include: ["web_search_call.action.sources"]` (falling back to `include: []`
+if rejected with HTTP 400). It does not spawn `codex exec` or depend on the
+Codex CLI binary.
+
+### Output sections
+
+`ai_web_search` returns every non-empty output section from the server and omits
+empty fields:
+
+- Summary text
+- `Sources (cited)` — inline `url_citation` annotations
+- `Search actions` — `web_search_call` actions and statuses
+- `All sources consulted` — deduplicated URLs from `web_search_call.action.sources`
+- `Reasoning summary` — reasoning summary items when returned
+- `Other outputs` — any other output items (with `encrypted_content` and empty values stripped)
+- `Meta` — provider (`codex`), model, response ID, status, active account label, and token usage
+
+When the Antigravity fallback answers, the output contains the summary text,
+`Sources (cited)`, and `Meta: provider=antigravity account=<label>`.
+
+## Fallback provider: Antigravity
+
+`ai_web_search` calls Codex first. If Codex fails for any reason (no usable
+credentials, every account returning `401`/`403`/`429`, other HTTP errors,
+network errors, streamed errors, or an empty result), the same call is retried
+once against Antigravity. A caller cancellation never falls back. If both
+providers fail, the tool error names both failures
+(`Codex: …; Antigravity fallback: …`).
+
+The fallback sends one HTTP request directly to the Antigravity backend,
+without spawning `agy` or running an agent loop. Tool parameters are folded
+into the search text: `domains` become `site:` hints (`site:a` or
+`(site:a OR site:b)`, not an enforced filter), and `queries` and `recency` are
+appended as extra instructions.
+
+The fallback is available when an active `antigravity` account exists in
+`~/.cli-proxy-api/`, or when `AGY_WEB_ACCESS_TOKEN` and `AGY_WEB_PROJECT` are
+set in the environment. Active CLIProxyAPI accounts are tried first (using each
+account's `project_id`, `antigravity_capability_hints.endpoint` on `*.googleapis.com`,
+and `web_search_model_ids[0]` unless `AGY_WEB_MODEL` is set), falling back to
+environment variables:
+
+| Variable                 | Purpose                                                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AGY_WEB_ACCESS_TOKEN`   | Fallback OAuth bearer token authorized for the Antigravity Cloud Code service. Used when no active CLIProxyAPI account exists.                                      |
+| `AGY_WEB_PROJECT`        | Fallback Antigravity backend project assigned to your account.                                                                                                      |
+| `AGY_WEB_MODEL`          | Optional. Overrides the model for all accounts (otherwise `web_search_model_ids[0]` or `gemini-3.8-flash-high`).                                                    |
+| `AGY_WEB_GROUNDING_TOOL` | Optional. `googleSearch` (default) or `enterpriseWebSearch` for accounts using that tool.                                                                           |
+| `AGY_WEB_USER_AGENT`     | Optional. Overrides the Antigravity client User-Agent. Cloud Code returns `403 SUBSCRIPTION_REQUIRED` without one; bump it if the built-in version becomes too old. |
+
+A CLI login alone does not enable the adapter. It does not read the OS keyring,
+refresh tokens, or accept Gemini API keys. Supply a fresh token and restart Pi
+when it expires. Don't paste credentials into prompts or commit them.
+
+**What was verified:** the local `agy` 1.5.15 binary identifies the built-in as
+`search_web` and contains the Go source path `third_party/oneharness/internal/tools/search_web.go`.
+Google also lists [SEARCH_WEB in the SDK](https://antigravity.google/docs/sdk/tools/).
+The HTTP adapter is experimental: it follows the [observed consumer request
+on CLI 1.2.9](https://github.com/google-antigravity/antigravity-cli/issues/1086),
+not a documented API contract for 1.5.15. That request posts to
+`https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent` with
+`requestType: "web_search"`. The report observed `enterpriseWebSearch` on the
+wire and grounding with `googleSearch` on some consumer accounts. Neither
+backend access nor model availability is guaranteed. A response without HTTP(S)
+source URLs in `groundingMetadata.groundingChunks` is a tool error, not a live
+search result. Antigravity is the last provider; there is no further fallback.
 
 ## Install
 
@@ -28,32 +93,45 @@ From npm after publishing:
 pi install npm:pi-codex-web
 ```
 
-## Authentication
+## Credentials priority
 
-By default the extension reads `~/.codex/auth.json`, or
-`$CODEX_HOME/auth.json` when `CODEX_HOME` is set. Set
-`CODEX_WEB_AUTH_PATH` to use another file.
+Both providers behind `ai_web_search` (Codex and the Antigravity fallback)
+resolve credentials in this order:
 
-The supported Codex file shape is the normal ChatGPT token form with
+1. Active JSON accounts in `~/.cli-proxy-api/` (override with
+   `CLI_PROXY_API_AUTH_DIR`; set to `""` to disable). An account is active when
+   its `type` matches (`codex` or `antigravity`), `disabled` is not `true`,
+   `access_token` and required account/project IDs are present, and `expired` is
+   not within 60 seconds of expiry.
+2. Fallback:
+   - Codex: `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`, or `CODEX_WEB_AUTH_PATH`).
+   - Antigravity: `AGY_WEB_ACCESS_TOKEN` + `AGY_WEB_PROJECT`.
+
+When multiple active accounts exist, they are tried sequentially in filename
+order; HTTP `401`, `403`, or `429` fails over to the next account. CLIProxyAPI
+files are read-only and never refreshed or modified by this extension (because
+CLIProxyAPI manages token rotation itself).
+
+For Codex `auth.json`, the supported ChatGPT token shape is
 `tokens.access_token`, `tokens.refresh_token`, and `tokens.account_id`. On a
-401 response the extension uses the same OAuth refresh client ID and scope as
-Codex, writes the rotated credentials back to the auth file, and retries once.
-
-API-key auth files containing `OPENAI_API_KEY` are also accepted. In that case
-the default endpoint is `https://api.openai.com/v1`.
+401 response against `auth.json`, the extension uses the same OAuth refresh
+client ID and scope as Codex, writes the rotated credentials back to
+`auth.json`, and retries once. API-key auth files containing `OPENAI_API_KEY`
+are also accepted (default endpoint: `https://api.openai.com/v1`).
 
 ## Configuration
 
 Environment variables:
 
-| Variable                 | Default                                 | Purpose                                    |
-| ------------------------ | --------------------------------------- | ------------------------------------------ |
-| `CODEX_HOME`             | `~/.codex`                              | Directory containing `auth.json`           |
-| `CODEX_WEB_AUTH_PATH`    | `$CODEX_HOME/auth.json`                 | Explicit auth file path                    |
-| `CODEX_WEB_MODEL`        | `gpt-6-luna`                            | Responses API model                        |
-| `CODEX_WEB_BASE_URL`     | `https://chatgpt.com/backend-api/codex` | ChatGPT/Codex Responses base URL           |
-| `CODEX_WEB_API_BASE_URL` | `https://api.openai.com/v1`             | Base URL used for API-key auth             |
-| `CODEX_WEB_ORIGINATOR`   | `codex_cli_rs`                          | Codex-compatible request originator header |
+| Variable                 | Default                                 | Purpose                                                |
+| ------------------------ | --------------------------------------- | ------------------------------------------------------ |
+| `CLI_PROXY_API_AUTH_DIR` | `~/.cli-proxy-api`                      | Directory of CLIProxyAPI JSON accounts (`""` disables) |
+| `CODEX_HOME`             | `~/.codex`                              | Directory containing `auth.json`                       |
+| `CODEX_WEB_AUTH_PATH`    | `$CODEX_HOME/auth.json`                 | Explicit auth file path                                |
+| `CODEX_WEB_MODEL`        | `gpt-6-luna`                            | Responses API model                                    |
+| `CODEX_WEB_BASE_URL`     | `https://chatgpt.com/backend-api/codex` | ChatGPT/Codex Responses base URL                       |
+| `CODEX_WEB_API_BASE_URL` | `https://api.openai.com/v1`             | Base URL used for API-key auth                         |
+| `CODEX_WEB_ORIGINATOR`   | `codex_cli_rs`                          | Codex-compatible request originator header             |
 
 ## Source reference
 
@@ -72,8 +150,8 @@ npm install
 npm run ci
 ```
 
-The tests use a mocked SSE Responses endpoint, so they do not send credentials
-or network requests.
+The web tests mock both Codex SSE and Antigravity JSON responses. They use
+no real credentials or network requests.
 
 ## Security
 
