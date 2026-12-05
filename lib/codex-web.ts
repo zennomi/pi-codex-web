@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   expandHome,
+  isCliProxyRemoteConfigured,
   isRecord,
   loadCliProxyAccounts,
   nonEmptyString,
@@ -613,21 +614,17 @@ export class CodexWebClient {
     };
   }
 
-  private remoteConfigured(): boolean {
-    if (this.cliProxyRemote !== undefined) return this.cliProxyRemote !== null;
-    return nonEmptyString(this.env.CLI_PROXY_API_URL) && nonEmptyString(this.env.CLI_PROXY_API_MANAGEMENT_KEY);
-  }
-
   private async resolveCredentialChain(
     signal?: AbortSignal,
   ): Promise<{ chain: Credentials[]; cliProxyError?: string }> {
     const chain: Credentials[] = [];
-    const cliProxyName = this.remoteConfigured() ? "cli-proxy remote" : "cli-proxy";
+    const cliProxyOptions = this.cliProxyOptions(signal);
+    const cliProxyName = isCliProxyRemoteConfigured(cliProxyOptions) ? "cli-proxy remote" : "cli-proxy";
 
     let cliProxyAccounts: CliProxyAccount[] = [];
     let cliProxyError: string | undefined;
     try {
-      cliProxyAccounts = await loadCliProxyAccounts("codex", this.cliProxyOptions(signal));
+      cliProxyAccounts = await loadCliProxyAccounts("codex", cliProxyOptions);
     } catch (error) {
       if (signal?.aborted) throw error;
       cliProxyError = `${cliProxyName}: ${errorSummary(error)}`;

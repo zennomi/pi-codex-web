@@ -8,7 +8,6 @@ import {
   cliProxyAuthDir,
   cliProxyRemoteConfig,
   hasActiveCliProxyAccount,
-  invalidateRemoteCliProxyCache,
   loadCliProxyAccounts,
   normalizeCliProxyUrl,
   reloadRemoteCliProxyAccount,
@@ -309,11 +308,8 @@ test("caches remote accounts for 5 minutes, drops cached tokens nearing expiry, 
   await loadCliProxyAccounts("codex", { ...options, now: now + 5 * 60_000 + 1 });
   assert.equal(fake.calls.list, 2);
 
-  invalidateRemoteCliProxyCache("antigravity");
-  await loadCliProxyAccounts("codex", { ...options, now: now + 5 * 60_000 + 2 });
-  assert.equal(fake.calls.list, 2);
-  invalidateRemoteCliProxyCache("codex");
-  const [account] = await loadCliProxyAccounts("codex", { ...options, now: now + 5 * 60_000 + 3 });
+  clearRemoteCliProxyCache();
+  const [account] = await loadCliProxyAccounts("codex", { ...options, now: now + 5 * 60_000 + 2 });
   assert.equal(fake.calls.list, 3);
 
   assert.equal(await reloadRemoteCliProxyAccount(account, options), undefined, "unchanged token is not retried");

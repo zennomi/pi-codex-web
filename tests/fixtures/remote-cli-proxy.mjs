@@ -8,6 +8,7 @@ export const REMOTE = { baseUrl: "https://cpa.example.test", managementKey: "mgt
  * @param {string[]} [options.failDownloads] names whose download returns HTTP 500
  * @param {number} [options.listStatus] force a status for the list endpoint
  * @param {(input: string, init: RequestInit) => Promise<Response>} [options.upstream] handler for non-management URLs
+ * @param {string} [options.managementKey] key the fake server accepts (defaults to REMOTE.managementKey)
  */
 export function remoteCliProxyFetch({
   files = {},
@@ -15,7 +16,6 @@ export function remoteCliProxyFetch({
   failDownloads = [],
   listStatus = 200,
   upstream,
-  baseUrl = REMOTE.baseUrl,
   managementKey = REMOTE.managementKey,
 } = {}) {
   const calls = { list: 0, downloads: [], upstream: [], inits: [] };
@@ -24,7 +24,7 @@ export function remoteCliProxyFetch({
   const fetchImpl = async (input, init = {}) => {
     const url = new URL(String(input));
     const path = `${url.origin}${url.pathname}`;
-    if (path === `${baseUrl}/v0/management/auth-files`) {
+    if (path === `${REMOTE.baseUrl}/v0/management/auth-files`) {
       calls.list++;
       calls.inits.push(init);
       if (!authorized(init)) return Response.json({ error: "invalid management key" }, { status: 401 });
@@ -38,7 +38,7 @@ export function remoteCliProxyFetch({
       }));
       return Response.json({ files: list });
     }
-    if (path === `${baseUrl}/v0/management/auth-files/download`) {
+    if (path === `${REMOTE.baseUrl}/v0/management/auth-files/download`) {
       const name = url.searchParams.get("name");
       calls.downloads.push(name);
       calls.inits.push(init);

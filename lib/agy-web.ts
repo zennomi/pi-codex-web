@@ -1,7 +1,7 @@
 import {
+  isCliProxyRemoteConfigured,
   isRecord,
   loadCliProxyAccounts,
-  nonEmptyString,
   reloadRemoteCliProxyAccount,
   type CliProxyAccount,
   type CliProxyRemoteConfig,
@@ -139,9 +139,7 @@ export async function searchAgyWeb(
     fetchImpl,
     signal: options.signal,
   };
-  const remoteConfigured = options.cliProxyRemote !== undefined
-    ? options.cliProxyRemote !== null
-    : nonEmptyString(env.CLI_PROXY_API_URL) && nonEmptyString(env.CLI_PROXY_API_MANAGEMENT_KEY);
+  const remoteConfigured = isCliProxyRemoteConfigured(cliProxyOptions);
 
   let accounts: CliProxyAccount[] = [];
   let cliProxyError: string | undefined;

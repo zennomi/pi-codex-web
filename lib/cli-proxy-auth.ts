@@ -144,10 +144,14 @@ function parseAccountDocument(
   return account;
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function sortJsonFilenames(entries: string[]): string[] {
   return entries
     .filter((name) => name.endsWith(".json") && !name.startsWith("."))
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    .sort(compareCodeUnits);
 }
 
 /** Normalizes a CLIProxyAPI base URL, accepting the Management UI URL (`…/management.html#/`) too. */
@@ -167,19 +171,31 @@ export function normalizeCliProxyUrl(raw: string): string {
   return `${url.origin}${path}`;
 }
 
+/** Raw (unvalidated) remote config from env; present only when both URL and management key are set. */
+function remoteConfigFromEnv(env: NodeJS.ProcessEnv): CliProxyRemoteConfig | undefined {
+  const baseUrl = env.CLI_PROXY_API_URL?.trim();
+  const managementKey = env.CLI_PROXY_API_MANAGEMENT_KEY?.trim();
+  return baseUrl && managementKey ? { baseUrl, managementKey } : undefined;
+}
+
+function normalizeRemoteConfig(remote: CliProxyRemoteConfig): CliProxyRemoteConfig {
+  return { baseUrl: normalizeCliProxyUrl(remote.baseUrl), managementKey: remote.managementKey.trim() };
+}
+
 /** Remote CLIProxyAPI config from env; enabled only when both URL and management key are set. */
 export function cliProxyRemoteConfig(env: NodeJS.ProcessEnv = process.env): CliProxyRemoteConfig | undefined {
-  const rawUrl = env.CLI_PROXY_API_URL?.trim();
-  const managementKey = env.CLI_PROXY_API_MANAGEMENT_KEY?.trim();
-  if (!rawUrl || !managementKey) return undefined;
-  return { baseUrl: normalizeCliProxyUrl(rawUrl), managementKey };
+  const remote = remoteConfigFromEnv(env);
+  return remote && normalizeRemoteConfig(remote);
+}
+
+/** Whether account loading uses a remote CLIProxyAPI instead of the local directory (URL not validated). */
+export function isCliProxyRemoteConfigured(options: Pick<CliProxyAuthOptions, "remote" | "env"> = {}): boolean {
+  if (options.remote !== undefined) return options.remote !== null;
+  return remoteConfigFromEnv(options.env ?? process.env) !== undefined;
 }
 
 function resolveRemote(options: CliProxyAuthOptions): CliProxyRemoteConfig | undefined {
-  if (options.remote !== undefined) {
-    if (options.remote === null) return undefined;
-    return { baseUrl: normalizeCliProxyUrl(options.remote.baseUrl), managementKey: options.remote.managementKey.trim() };
-  }
+  if (options.remote !== undefined) return options.remote === null ? undefined : normalizeRemoteConfig(options.remote);
   return cliProxyRemoteConfig(options.env ?? process.env);
 }
 
@@ -195,13 +211,7 @@ function remoteCacheKey(remote: CliProxyRemoteConfig, type: CliProxyAccountType)
   return `${remote.baseUrl}\u0000${keyHash}\u0000${type}`;
 }
 
-/** Drops cached remote accounts (all types, or only `type`). */
-export function invalidateRemoteCliProxyCache(type?: CliProxyAccountType): void {
-  for (const key of [...remoteCache.keys()]) {
-    if (!type || key.endsWith(`\u0000${type}`)) remoteCache.delete(key);
-  }
-}
-
+/** Drops all cached remote accounts. */
 export function clearRemoteCliProxyCache(): void {
   remoteCache.clear();
 }
@@ -217,6 +227,10 @@ function fetchFailureReason(error: unknown): string {
   return String(error);
 }
 
+function managementUrl(remote: CliProxyRemoteConfig, path: string): string {
+  return `${remote.baseUrl}/v0/management/${path}`;
+}
+
 async function managementGet(
   remote: CliProxyRemoteConfig,
   path: string,
@@ -226,7 +240,7 @@ async function managementGet(
   const timeout = AbortSignal.timeout(REMOTE_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetchImpl(`${remote.baseUrl}/v0/management/${path}`, {
+    response = await fetchImpl(managementUrl(remote, path), {
       method: "GET",
       headers: { accept: "application/json", authorization: `Bearer ${remote.managementKey}` },
       redirect: "error",
@@ -268,13 +282,13 @@ async function fetchRemoteAccounts(
     .map((entry) => entry.name)
     .filter(nonEmptyString)
     .map((name) => name.trim());
-  const sortedNames = [...new Set(names)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const sortedNames = [...new Set(names)].sort(compareCodeUnits);
 
   const downloads = await Promise.allSettled(sortedNames.map(async (name) => {
     const path = `auth-files/download?name=${encodeURIComponent(name)}`;
     const response = await managementGet(remote, path, fetchImpl, signal);
     const raw = await response.text();
-    return parseAccountDocument(raw, type, name, `${remote.baseUrl}/v0/management/${path}`, now, "remote");
+    return parseAccountDocument(raw, type, name, managementUrl(remote, path), now, "remote");
   }));
   if (signal?.aborted) throw signal.reason ?? new Error("aborted");
 
@@ -286,7 +300,7 @@ async function fetchRemoteAccounts(
 }
 
 /** Loads accounts from a remote CLIProxyAPI Management API, cached in memory for 5 minutes. */
-export async function loadRemoteCliProxyAccounts(
+async function loadRemoteCliProxyAccounts(
   type: CliProxyAccountType,
   remote: CliProxyRemoteConfig,
   options: Pick<CliProxyAuthOptions, "fetchImpl" | "signal" | "now"> = {},
