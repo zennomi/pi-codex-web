@@ -12,6 +12,12 @@ const {
   responsesEndpoint,
 } = await import("../lib/codex-web.ts");
 const { default: registerCodexWeb, resultText, agyResultText } = await import("../extensions/codex-web.ts");
+const { clearRemoteCliProxyCache } = await import("../lib/cli-proxy-auth.ts");
+const { REMOTE, remoteCliProxyFetch } = await import("./fixtures/remote-cli-proxy.mjs");
+
+// Keep the host's remote CLIProxyAPI config from leaking into tests that read process.env.
+delete process.env.CLI_PROXY_API_URL;
+delete process.env.CLI_PROXY_API_MANAGEMENT_KEY;
 
 function sse(events) {
   return `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
@@ -585,4 +591,53 @@ test("ai_web_search tool falls back to Antigravity when every Codex account fail
       }
     },
   );
+});
+
+test("uses remote CLIProxyAPI codex accounts and reloads a rotated token once after HTTP 401", async () => {
+  clearRemoteCliProxyCache();
+  const fake = remoteCliProxyFetch({
+    files: {
+      "codex-a.json": { type: "codex", email: "remote@example.com", access_token: "remote-old", account_id: "remote-acc" },
+    },
+    upstream: async (_url, init) => {
+      if (init.headers.authorization === "Bearer remote-old") {
+        fake.files["codex-a.json"].access_token = "remote-new";
+        return new Response("expired", { status: 401 });
+      }
+      return responseFor([{ type: "response.completed", response: { id: "resp-remote" } }]);
+    },
+  });
+  const client = new CodexWebClient({
+    authPath: join(tmpdir(), "pi-codex-web-missing-auth.json"),
+    env: {
+      CLI_PROXY_API_URL: `${REMOTE.baseUrl}/management.html#/`,
+      CLI_PROXY_API_MANAGEMENT_KEY: REMOTE.managementKey,
+      CLI_PROXY_API_AUTH_DIR: "",
+    },
+    baseUrl: "https://example.test/backend-api/codex",
+    fetchImpl: fake.fetchImpl,
+  });
+
+  const result = await client.run({ q: "remote test" });
+  assert.equal(result.account, "remote@example.com");
+  assert.equal(result.responseId, "resp-remote");
+  assert.deepEqual(fake.calls.upstream.map(({ init }) => init.headers.authorization), ["Bearer remote-old", "Bearer remote-new"]);
+  assert.equal(fake.calls.upstream[1].init.headers["chatgpt-account-id"], "remote-acc");
+  assert.equal(fake.calls.list, 2);
+  assert.ok(!fake.calls.upstream.some(({ url }) => url.includes("auth.openai.com")), "must not refresh remote tokens");
+});
+
+test("reports remote CLIProxyAPI management errors without leaking the key", async () => {
+  clearRemoteCliProxyCache();
+  const fake = remoteCliProxyFetch({ managementKey: "mgt-other-key" });
+  const client = new CodexWebClient({
+    authPath: join(tmpdir(), "pi-codex-web-missing-auth.json"),
+    cliProxyRemote: REMOTE,
+    fetchImpl: fake.fetchImpl,
+  });
+  await assert.rejects(client.run({ q: "remote test" }), (error) => {
+    assert.match(error.message, /No usable credentials \(cli-proxy remote: CLIProxyAPI management request failed \(HTTP 401\); auth\.json: /);
+    assert.doesNotMatch(error.message, /mgt-/);
+    return true;
+  });
 });

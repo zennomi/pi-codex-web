@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { agyPrompt, searchAgyWeb } from "../lib/agy-web.ts";
+import { clearRemoteCliProxyCache } from "../lib/cli-proxy-auth.ts";
+import { REMOTE, remoteCliProxyFetch } from "./fixtures/remote-cli-proxy.mjs";
 
 const env = {
   AGY_WEB_ACCESS_TOKEN: "test-token",
@@ -206,4 +208,63 @@ test("sends the composed prompt for multi-domain, related-query, and recency inp
       return Response.json({ candidates });
     },
   });
+});
+
+test("uses remote CLIProxyAPI antigravity accounts and reloads a rotated token after HTTP 401", async () => {
+  clearRemoteCliProxyCache();
+  const fake = remoteCliProxyFetch({
+    files: {
+      "antigravity-a.json": {
+        type: "antigravity",
+        email: "remote-agy@example.com",
+        access_token: "agy-old",
+        project_id: "remote-proj",
+        antigravity_capability_hints: { web_search_model_ids: ["gemini-remote"] },
+      },
+    },
+    upstream: async (_url, init) => {
+      if (init.headers.authorization === "Bearer agy-old") {
+        fake.files["antigravity-a.json"].access_token = "agy-new";
+        return new Response("expired", { status: 401 });
+      }
+      return Response.json({ response: { candidates } });
+    },
+  });
+
+  const result = await searchAgyWeb(input, {
+    env: { CLI_PROXY_API_AUTH_DIR: "", CLI_PROXY_API_URL: REMOTE.baseUrl, CLI_PROXY_API_MANAGEMENT_KEY: REMOTE.managementKey },
+    fetchImpl: fake.fetchImpl,
+  });
+  assert.equal(result.account, "remote-agy@example.com");
+  assert.equal(result.text, "Release notes.");
+  assert.deepEqual(fake.calls.upstream.map(({ init }) => init.headers.authorization), ["Bearer agy-old", "Bearer agy-new"]);
+  const body = JSON.parse(fake.calls.upstream[1].init.body);
+  assert.equal(body.project, "remote-proj");
+  assert.equal(body.model, "gemini-remote");
+});
+
+test("remote CLIProxyAPI without antigravity accounts or with a failing management API reports why", async () => {
+  clearRemoteCliProxyCache();
+  const empty = remoteCliProxyFetch({ files: { "codex-a.json": { type: "codex", access_token: "t", account_id: "a" } } });
+  await assert.rejects(
+    searchAgyWeb(input, { env: { CLI_PROXY_API_AUTH_DIR: "" }, cliProxyRemote: REMOTE, fetchImpl: empty.fetchImpl }),
+    /antigravity account to the remote CLIProxyAPI/,
+  );
+
+  clearRemoteCliProxyCache();
+  const denied = remoteCliProxyFetch({ managementKey: "mgt-other" });
+  await assert.rejects(
+    searchAgyWeb(input, { env: { CLI_PROXY_API_AUTH_DIR: "" }, cliProxyRemote: REMOTE, fetchImpl: denied.fetchImpl }),
+    (error) => {
+      assert.match(error.message, /management request failed \(HTTP 401\)/);
+      assert.doesNotMatch(error.message, /mgt-/);
+      return true;
+    },
+  );
+
+  // Env fallback still works when the remote management API fails.
+  clearRemoteCliProxyCache();
+  const fallback = remoteCliProxyFetch({ managementKey: "mgt-other", upstream: async () => Response.json({ response: { candidates } }) });
+  const result = await searchAgyWeb(input, { env, cliProxyRemote: REMOTE, fetchImpl: fallback.fetchImpl });
+  assert.equal(result.account, "env");
 });

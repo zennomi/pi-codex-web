@@ -7,6 +7,9 @@ import {
   isRecord,
   loadCliProxyAccounts,
   nonEmptyString,
+  reloadRemoteCliProxyAccount,
+  type CliProxyAccount,
+  type CliProxyRemoteConfig,
 } from "./cli-proxy-auth.ts";
 
 export interface WebSearchOperation {
@@ -62,6 +65,8 @@ export interface CodexWebResult {
 export interface CodexWebClientOptions {
   authPath?: string;
   cliProxyDir?: string | null;
+  /** Remote CLIProxyAPI management config; `null` disables remote, `undefined` reads env. */
+  cliProxyRemote?: CliProxyRemoteConfig | null;
   env?: NodeJS.ProcessEnv;
   baseUrl?: string;
   model?: string;
@@ -94,6 +99,7 @@ interface Credentials {
   accessToken: string;
   refreshToken?: string;
   accountId?: string;
+  cliProxyAccount?: CliProxyAccount;
 }
 
 interface ParsedResponse {
@@ -561,9 +567,21 @@ function errorSummary(error: unknown): string {
   return String(error);
 }
 
+function cliProxyCredentials(account: CliProxyAccount): Credentials {
+  return {
+    source: "cli-proxy",
+    label: account.label,
+    kind: "chatgpt",
+    accessToken: account.accessToken,
+    accountId: account.accountId,
+    cliProxyAccount: account,
+  };
+}
+
 export class CodexWebClient {
   private readonly authPath: string;
   private readonly cliProxyDir: string | null | undefined;
+  private readonly cliProxyRemote: CliProxyRemoteConfig | null | undefined;
   private readonly env: NodeJS.ProcessEnv;
   private readonly baseUrl: string;
   private readonly model: string;
@@ -578,27 +596,44 @@ export class CodexWebClient {
     this.env = options.env ?? process.env;
     this.authPath = options.authPath ?? defaultCodexAuthPath(this.env);
     this.cliProxyDir = options.cliProxyDir;
+    this.cliProxyRemote = options.cliProxyRemote;
     this.model = options.model ?? this.env.CODEX_WEB_MODEL ?? DEFAULT_MODEL;
     this.originator = options.originator ?? this.env.CODEX_WEB_ORIGINATOR ?? CODEX_ORIGINATOR;
     this.fetchImpl = fetchImpl;
     this.baseUrl = options.baseUrl ?? this.env.CODEX_WEB_BASE_URL ?? DEFAULT_CODEX_BASE_URL;
   }
 
-  private async resolveCredentialChain(): Promise<Credentials[]> {
-    const chain: Credentials[] = [];
-
-    const cliProxyAccounts = await loadCliProxyAccounts("codex", {
+  private cliProxyOptions(signal?: AbortSignal) {
+    return {
       dir: this.cliProxyDir,
+      remote: this.cliProxyRemote,
       env: this.env,
-    });
+      fetchImpl: this.fetchImpl,
+      signal,
+    };
+  }
+
+  private remoteConfigured(): boolean {
+    if (this.cliProxyRemote !== undefined) return this.cliProxyRemote !== null;
+    return nonEmptyString(this.env.CLI_PROXY_API_URL) && nonEmptyString(this.env.CLI_PROXY_API_MANAGEMENT_KEY);
+  }
+
+  private async resolveCredentialChain(
+    signal?: AbortSignal,
+  ): Promise<{ chain: Credentials[]; cliProxyError?: string }> {
+    const chain: Credentials[] = [];
+    const cliProxyName = this.remoteConfigured() ? "cli-proxy remote" : "cli-proxy";
+
+    let cliProxyAccounts: CliProxyAccount[] = [];
+    let cliProxyError: string | undefined;
+    try {
+      cliProxyAccounts = await loadCliProxyAccounts("codex", this.cliProxyOptions(signal));
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      cliProxyError = `${cliProxyName}: ${errorSummary(error)}`;
+    }
     for (const account of cliProxyAccounts) {
-      chain.push({
-        source: "cli-proxy",
-        label: account.label,
-        kind: "chatgpt",
-        accessToken: account.accessToken,
-        accountId: account.accountId,
-      });
+      chain.push(cliProxyCredentials(account));
     }
 
     let authFileError: string | undefined;
@@ -610,16 +645,16 @@ export class CodexWebClient {
 
     if (chain.length === 0) {
       throw new Error(
-        `No usable credentials (cli-proxy: 0 active; auth.json: ${authFileError ?? "unavailable"})`,
+        `No usable credentials (${cliProxyError ?? `${cliProxyName}: 0 active`}; auth.json: ${authFileError ?? "unavailable"})`,
       );
     }
 
-    return chain;
+    return { chain, cliProxyError };
   }
 
   async run(operation: WebSearchOperation, signal?: AbortSignal): Promise<CodexWebResult> {
-    const chain = await this.resolveCredentialChain();
-    const failures: string[] = [];
+    const { chain, cliProxyError } = await this.resolveCredentialChain(signal);
+    const failures: string[] = cliProxyError ? [cliProxyError] : [];
 
     for (const initialCredentials of chain) {
       let credentials = initialCredentials;
@@ -631,6 +666,7 @@ export class CodexWebClient {
       );
 
       let refreshed = false;
+      let reloadedRemote = false;
       let retriedWithoutInclude = false;
 
       while (true) {
@@ -675,6 +711,16 @@ export class CodexWebClient {
           credentials = await refreshCredentials(this.authPath, credentials, this.fetchImpl, signal);
           refreshed = true;
           continue;
+        }
+
+        if (response.status === 401 && credentials.cliProxyAccount?.source === "remote" && !reloadedRemote) {
+          reloadedRemote = true;
+          await response.body?.cancel().catch(() => {});
+          const fresh = await reloadRemoteCliProxyAccount(credentials.cliProxyAccount, this.cliProxyOptions(signal));
+          if (fresh) {
+            credentials = cliProxyCredentials(fresh);
+            continue;
+          }
         }
 
         if (FAILOVER_STATUSES.has(response.status)) {

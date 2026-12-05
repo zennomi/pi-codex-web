@@ -48,7 +48,7 @@ into the search text: `domains` become `site:` hints (`site:a` or
 appended as extra instructions.
 
 The fallback is available when an active `antigravity` account exists in
-`~/.cli-proxy-api/`, or when `AGY_WEB_ACCESS_TOKEN` and `AGY_WEB_PROJECT` are
+`~/.cli-proxy-api/` (or on the configured remote CLIProxyAPI), or when `AGY_WEB_ACCESS_TOKEN` and `AGY_WEB_PROJECT` are
 set in the environment. Active CLIProxyAPI accounts are tried first (using each
 account's `project_id`, `antigravity_capability_hints.endpoint` on `*.googleapis.com`,
 and `web_search_model_ids[0]` unless `AGY_WEB_MODEL` is set), falling back to
@@ -98,19 +98,30 @@ pi install npm:pi-codex-web
 Both providers behind `ai_web_search` (Codex and the Antigravity fallback)
 resolve credentials in this order:
 
-1. Active JSON accounts in `~/.cli-proxy-api/` (override with
-   `CLI_PROXY_API_AUTH_DIR`; set to `""` to disable). An account is active when
-   its `type` matches (`codex` or `antigravity`), `disabled` is not `true`,
-   `access_token` and required account/project IDs are present, and `expired` is
-   not within 60 seconds of expiry.
+1. Active CLIProxyAPI accounts, from one of:
+   - **Remote CLIProxyAPI** when both `CLI_PROXY_API_URL` and
+     `CLI_PROXY_API_MANAGEMENT_KEY` are set. Accounts are listed and downloaded
+     through the Management API (`/v0/management/auth-files`) and **replace** the
+     local directory. Entries marked `disabled` or `unavailable` are skipped.
+     The Management UI URL (`http://host:8317/management.html#/`) is accepted as
+     `CLI_PROXY_API_URL`. Results are cached in memory for 5 minutes; when an
+     upstream request returns `401`, the accounts are re-downloaded once and the
+     request is retried if the token changed.
+   - Otherwise, JSON accounts in `~/.cli-proxy-api/` (override with
+     `CLI_PROXY_API_AUTH_DIR`; set to `""` to disable).
+
+   An account is active when its `type` matches (`codex` or `antigravity`),
+   `disabled` is not `true`, `access_token` and required account/project IDs are
+   present, and `expired` is not within 60 seconds of expiry. If the remote
+   Management API fails, the error is reported and the fallbacks below are used.
 2. Fallback:
    - Codex: `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`, or `CODEX_WEB_AUTH_PATH`).
    - Antigravity: `AGY_WEB_ACCESS_TOKEN` + `AGY_WEB_PROJECT`.
 
 When multiple active accounts exist, they are tried sequentially in filename
 order; HTTP `401`, `403`, or `429` fails over to the next account. CLIProxyAPI
-files are read-only and never refreshed or modified by this extension (because
-CLIProxyAPI manages token rotation itself).
+accounts (local or remote) are read-only and never refreshed or modified by this
+extension (because CLIProxyAPI manages token rotation itself).
 
 For Codex `auth.json`, the supported ChatGPT token shape is
 `tokens.access_token`, `tokens.refresh_token`, and `tokens.account_id`. On a
@@ -123,15 +134,17 @@ are also accepted (default endpoint: `https://api.openai.com/v1`).
 
 Environment variables:
 
-| Variable                 | Default                                 | Purpose                                                |
-| ------------------------ | --------------------------------------- | ------------------------------------------------------ |
-| `CLI_PROXY_API_AUTH_DIR` | `~/.cli-proxy-api`                      | Directory of CLIProxyAPI JSON accounts (`""` disables) |
-| `CODEX_HOME`             | `~/.codex`                              | Directory containing `auth.json`                       |
-| `CODEX_WEB_AUTH_PATH`    | `$CODEX_HOME/auth.json`                 | Explicit auth file path                                |
-| `CODEX_WEB_MODEL`        | `gpt-6-luna`                            | Responses API model                                    |
-| `CODEX_WEB_BASE_URL`     | `https://chatgpt.com/backend-api/codex` | ChatGPT/Codex Responses base URL                       |
-| `CODEX_WEB_API_BASE_URL` | `https://api.openai.com/v1`             | Base URL used for API-key auth                         |
-| `CODEX_WEB_ORIGINATOR`   | `codex_cli_rs`                          | Codex-compatible request originator header             |
+| Variable                       | Default                                 | Purpose                                                |
+| ------------------------------ | --------------------------------------- | ------------------------------------------------------ |
+| `CLI_PROXY_API_AUTH_DIR`       | `~/.cli-proxy-api`                      | Directory of CLIProxyAPI JSON accounts (`""` disables) |
+| `CLI_PROXY_API_URL`            | unset                                   | Remote CLIProxyAPI base URL (replaces the local dir)   |
+| `CLI_PROXY_API_MANAGEMENT_KEY` | unset                                   | Remote CLIProxyAPI management key (required with URL)  |
+| `CODEX_HOME`                   | `~/.codex`                              | Directory containing `auth.json`                       |
+| `CODEX_WEB_AUTH_PATH`          | `$CODEX_HOME/auth.json`                 | Explicit auth file path                                |
+| `CODEX_WEB_MODEL`              | `gpt-6-luna`                            | Responses API model                                    |
+| `CODEX_WEB_BASE_URL`           | `https://chatgpt.com/backend-api/codex` | ChatGPT/Codex Responses base URL                       |
+| `CODEX_WEB_API_BASE_URL`       | `https://api.openai.com/v1`             | Base URL used for API-key auth                         |
+| `CODEX_WEB_ORIGINATOR`         | `codex_cli_rs`                          | Codex-compatible request originator header             |
 
 ## Source reference
 
@@ -158,6 +171,13 @@ no real credentials or network requests.
 This extension reads local Codex credentials and sends them to the configured
 Responses endpoint. Keep `auth.json` private and review the endpoint-related
 environment variables before loading third-party extensions.
+
+`CLI_PROXY_API_MANAGEMENT_KEY` grants access to every OAuth token stored on the
+remote CLIProxyAPI. Reach the Management API over HTTPS or a private tunnel
+(SSH, WireGuard, Tailscale) rather than plain HTTP on the public internet, and
+keep the key out of shell history and committed files. Management requests
+refuse redirects so the key is not forwarded to another host, and error
+messages never include the key or downloaded tokens.
 
 See [`SECURITY.md`](SECURITY.md) for vulnerability reports.
 

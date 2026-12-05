@@ -1,4 +1,11 @@
-import { isRecord, loadCliProxyAccounts } from "./cli-proxy-auth.ts";
+import {
+  isRecord,
+  loadCliProxyAccounts,
+  nonEmptyString,
+  reloadRemoteCliProxyAccount,
+  type CliProxyAccount,
+  type CliProxyRemoteConfig,
+} from "./cli-proxy-auth.ts";
 
 // Antigravity's observed Cloud Code wire format (not a public, versioned API).
 const ENDPOINT = "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent";
@@ -29,6 +36,18 @@ interface AgyCredential {
   project: string;
   endpoint: string;
   defaultModel: string;
+  cliProxyAccount?: CliProxyAccount;
+}
+
+function accountCredential(account: CliProxyAccount): AgyCredential {
+  return {
+    label: account.label,
+    accessToken: account.accessToken,
+    project: account.projectId!,
+    endpoint: resolveEndpoint(account.endpoint),
+    defaultModel: account.webSearchModels?.[0] ?? DEFAULT_MODEL,
+    cliProxyAccount: account,
+  };
 }
 
 function cleanList(values: string[] | undefined): string[] {
@@ -105,23 +124,35 @@ export async function searchAgyWeb(
   options: {
     env?: NodeJS.ProcessEnv;
     cliProxyDir?: string | null;
+    /** Remote CLIProxyAPI management config; `null` disables remote, `undefined` reads env. */
+    cliProxyRemote?: CliProxyRemoteConfig | null;
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
   } = {},
 ): Promise<AgyWebResult> {
   const env = options.env ?? process.env;
-  const accounts = await loadCliProxyAccounts("antigravity", {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const cliProxyOptions = {
     dir: options.cliProxyDir,
+    remote: options.cliProxyRemote,
     env,
-  });
+    fetchImpl,
+    signal: options.signal,
+  };
+  const remoteConfigured = options.cliProxyRemote !== undefined
+    ? options.cliProxyRemote !== null
+    : nonEmptyString(env.CLI_PROXY_API_URL) && nonEmptyString(env.CLI_PROXY_API_MANAGEMENT_KEY);
 
-  const chain: AgyCredential[] = accounts.map((account) => ({
-    label: account.label,
-    accessToken: account.accessToken,
-    project: account.projectId!,
-    endpoint: resolveEndpoint(account.endpoint),
-    defaultModel: account.webSearchModels?.[0] ?? DEFAULT_MODEL,
-  }));
+  let accounts: CliProxyAccount[] = [];
+  let cliProxyError: string | undefined;
+  try {
+    accounts = await loadCliProxyAccounts("antigravity", cliProxyOptions);
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    cliProxyError = error instanceof Error ? error.message : String(error);
+  }
+
+  const chain: AgyCredential[] = accounts.map(accountCredential);
 
   const envToken = env.AGY_WEB_ACCESS_TOKEN?.trim();
   const envProject = env.AGY_WEB_PROJECT?.trim();
@@ -136,9 +167,11 @@ export async function searchAgyWeb(
   }
 
   if (chain.length === 0) {
-    throw new Error(
-      "Set AGY_WEB_ACCESS_TOKEN and AGY_WEB_PROJECT (or configure an active antigravity account in ~/.cli-proxy-api) for Antigravity search.",
-    );
+    const source = remoteConfigured
+      ? "add an active antigravity account to the remote CLIProxyAPI at CLI_PROXY_API_URL"
+      : "configure an active antigravity account in ~/.cli-proxy-api, or set CLI_PROXY_API_URL and CLI_PROXY_API_MANAGEMENT_KEY";
+    const detail = cliProxyError ? ` (${cliProxyError})` : "";
+    throw new Error(`Set AGY_WEB_ACCESS_TOKEN and AGY_WEB_PROJECT (or ${source}) for Antigravity search.${detail}`);
   }
 
   const query = input.query.trim();
@@ -150,52 +183,63 @@ export async function searchAgyWeb(
 
   const explicitModel = env.AGY_WEB_MODEL?.trim();
   const prompt = agyPrompt(input);
-  const fetchImpl = options.fetchImpl ?? fetch;
   const userAgent = env.AGY_WEB_USER_AGENT?.trim() || DEFAULT_USER_AGENT;
-  const failures: string[] = [];
+  const failures: string[] = cliProxyError ? [cliProxyError] : [];
 
-  for (const cred of chain) {
-    const body = {
-      project: cred.project,
-      model: explicitModel || cred.defaultModel,
-      requestType: "web_search",
-      request: {
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        systemInstruction: { parts: [{ text: "Search the web for the query and summarize the results using the sources found." }] },
-        tools: [{ [tool]: {} }],
-        generationConfig: {},
-      },
-    };
-    const timeout = AbortSignal.timeout(60_000);
-    const response = await fetchImpl(cred.endpoint, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${cred.accessToken}`,
-        "content-type": "application/json",
-        "user-agent": userAgent,
-      },
-      body: JSON.stringify(body),
-      redirect: "error",
-      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
-    });
+  for (const initialCred of chain) {
+    let cred = initialCred;
+    let reloadedRemote = false;
+    while (true) {
+      const body = {
+        project: cred.project,
+        model: explicitModel || cred.defaultModel,
+        requestType: "web_search",
+        request: {
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          systemInstruction: { parts: [{ text: "Search the web for the query and summarize the results using the sources found." }] },
+          tools: [{ [tool]: {} }],
+          generationConfig: {},
+        },
+      };
+      const timeout = AbortSignal.timeout(60_000);
+      const response = await fetchImpl(cred.endpoint, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${cred.accessToken}`,
+          "content-type": "application/json",
+          "user-agent": userAgent,
+        },
+        body: JSON.stringify(body),
+        redirect: "error",
+        signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+      });
 
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      if (FAILOVER_STATUSES.has(response.status) && chain.length > 1) {
-        failures.push(`${cred.label}: HTTP ${response.status}`);
-        continue;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        if (response.status === 401 && cred.cliProxyAccount?.source === "remote" && !reloadedRemote) {
+          reloadedRemote = true;
+          const fresh = await reloadRemoteCliProxyAccount(cred.cliProxyAccount, cliProxyOptions);
+          if (fresh) {
+            cred = accountCredential(fresh);
+            continue;
+          }
+        }
+        if (FAILOVER_STATUSES.has(response.status) && chain.length > 1) {
+          failures.push(`${cred.label}: HTTP ${response.status}`);
+          break;
+        }
+        throw new Error(httpErrorMessage(response.status));
       }
-      throw new Error(httpErrorMessage(response.status));
-    }
 
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      if (error instanceof SyntaxError) throw new Error("Antigravity returned invalid JSON.");
-      throw error;
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch (error) {
+        if (error instanceof SyntaxError) throw new Error("Antigravity returned invalid JSON.");
+        throw error;
+      }
+      return { ...parseResult(payload), account: cred.label };
     }
-    return { ...parseResult(payload), account: cred.label };
   }
 
   throw new Error(`Antigravity web search failed across all accounts (${failures.join(", ")}).`);
